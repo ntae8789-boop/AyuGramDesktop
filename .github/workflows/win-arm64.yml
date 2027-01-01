@@ -67,6 +67,10 @@ jobs:
         with:
           path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
 
+      - name: Init cmake submodule
+        shell: bash
+        run: git -C "$TBUILD/$REPO_NAME" submodule update --init --depth 1 cmake
+
       - name: Compute SDK and cache key
         shell: bash
         run: |
