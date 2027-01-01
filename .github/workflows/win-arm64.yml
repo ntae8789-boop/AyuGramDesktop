@@ -361,53 +361,7 @@ jobs:
           cmake --build ..\out --config Release --target Telegram --parallel
 
       - name: Verify ARM64 binaries and package portable ZIP
-        shell: pwsh
-        run: |
-          $outDir = Join-Path $env:TBUILD "$($env:REPO_NAME)\out\Release"
-          $exe = Join-Path $outDir "AyuGram.exe"
-          $helper = Join-Path $outDir "modules\arm64\TelegramWidgetHelper.exe"
-
-          if (-not (Test-Path $exe)) { throw "Missing $exe" }
-          if (-not (Test-Path $helper)) { throw "Missing $helper" }
-
-          function Assert-Arm64Pe($path) {
-            $bytes = [System.IO.File]::ReadAllBytes($path)
-            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
-            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
-            Write-Host ("{0}: size={1:N2} MB, PE Machine=0x{2:X4}" -f (Split-Path $path -Leaf), ($bytes.Length / 1MB), $machine)
-            if ($machine -ne 0xAA64) {
-              throw "$path is not ARM64 (expected 0xAA64, got 0x$($machine.ToString('X4')))"
-            }
-          }
-
-          Assert-Arm64Pe $exe
-          Assert-Arm64Pe $helper
-
-          $stage = Join-Path $env:GITHUB_WORKSPACE "release_stage\AyuGram"
-          New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item $exe $stage
-          Copy-Item (Join-Path $outDir "modules") (Join-Path $stage "modules") -Recurse -Force
-
-          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
-          New-Item -ItemType Directory -Force -Path $dist | Out-Null
-          $zipName = "AyuGram-v$($env:APP_VERSION)-win-arm64-portable.zip"
-          $zipPath = Join-Path $dist $zipName
-          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
-          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
-            $sevenZip = Get-Item "C:\Program Files\7-Zip\7z.exe"
-          }
-          if ($sevenZip) {
-            & $sevenZip.FullName a -tzip -mx9 $zipPath "$stage\*"
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          } else {
-            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
-          }
-
-          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
-          "$hash  $zipName" | Set-Content (Join-Path $dist "$zipName.sha256") -Encoding ascii
-          Write-Host "Packaged: $zipName (SHA256: $hash)"
-          echo "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-          echo "ZIP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+        run: python "%TBUILD%\%REPO_NAME%\.github\scripts\package_win_arm64.py"
 
       - name: Upload portable ZIP artifact
         uses: actions/upload-artifact@v7
@@ -422,9 +376,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           TAG="v${APP_VERSION}-win-arm64"
           TITLE="AyuGram Desktop v${APP_VERSION} (Windows ARM64)"
-          NOTES=$(cat <<EOF
+          NOTES_FILE="${RUNNER_TEMP}/release_notes.md"
+          cat > "$NOTES_FILE" <<EOF
           Native **Windows on ARM (ARM64)** Release portable build of [AyuGram/AyuGramDesktop](https://github.com/AyuGram/AyuGramDesktop) \`v${APP_VERSION}\`.
 
           ### Contents
@@ -433,18 +389,19 @@ jobs:
 
           ### Notes
           - Built natively on GitHub Actions \`windows-11-arm\` with Visual Studio 2026 ARM64 Build Tools.
-          - Auto-update and crash reporting are disabled in this community/self-built ARM64 release so it will not be overwritten by x64 or stock Telegram updates.
+          - Auto-update and crash reporting are disabled in this self-built ARM64 release so it will not be overwritten by x64 or stock Telegram updates.
           - Extract the entire archive (keep the \`modules\` folder next to \`AyuGram.exe\`) and launch \`AyuGram.exe\`.
 
           ### SHA-256
           \`${ZIP_SHA256}  ${ZIP_NAME}\`
           EOF
-          )
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" --clobber
-            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          if gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" -R "$GITHUB_REPOSITORY" --clobber
+            gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --title "$TITLE" --notes-file "$NOTES_FILE"
           else
             gh release create "$TAG" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" \
+              -R "$GITHUB_REPOSITORY" \
+              --target "$GITHUB_SHA" \
               --title "$TITLE" \
-              --notes "$NOTES"
+              --notes-file "$NOTES_FILE"
           fi
