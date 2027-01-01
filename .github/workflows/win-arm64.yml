@@ -1,0 +1,446 @@
+name: Windows ARM64 Release
+
+on:
+  push:
+    branches:
+      - win-arm64
+      - dev
+    paths-ignore:
+      - '**.md'
+      - 'changelog.txt'
+      - 'LEGAL'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      only_libs:
+        description: "Only build and cache libraries"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Publish portable ZIP to GitHub Releases"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+env:
+  PREPARE_PATH: "Telegram/build/prepare/prepare.py"
+  SKIP_DUMPSYMS: "1"
+
+jobs:
+  libraries:
+    name: Prepare Libraries (ARM64 Release)
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          # The _Instances registry is how vswhere finds Visual Studio.
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries>>%GITHUB_ENV%
+
+      - name: Get repository name
+        shell: bash
+        run: echo "REPO_NAME=${GITHUB_REPOSITORY##*/}" >> $GITHUB_ENV
+
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+
+      - name: Compute SDK and cache key
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" "$DOCPATH" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+
+          CACHE_KEY="$({
+            sha256sum "$TBUILD/$REPO_NAME/$PREPARE_PATH"
+            sha256sum "$TBUILD/$REPO_NAME/Telegram/build/prepare/msvc.py"
+            sha256sum "$TBUILD/$REPO_NAME/Telegram/build/qt_version.py"
+            echo "$SDK"
+            echo "win-arm64-release-v1"
+          } | sha256sum | awk '{ print $1 }')"
+          echo "CACHE_KEY=$CACHE_KEY" >> "$GITHUB_ENV"
+          echo "SDK=$SDK CACHE_KEY=$CACHE_KEY"
+
+          git config --global user.email "builder@example.com"
+          git config --global user.name "AyuGram Builder"
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-arm64-third-party-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-third-party-
+
+      - name: Restore Libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-libs-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-libs-
+
+      - name: Restore Qt cache
+        id: cache-qt
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-qt-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-qt-
+
+      - name: Install VS 2026 Build Tools (ARM64)
+        if: steps.cache-third-party.outputs.cache-hit != 'true' || steps.cache-libs.outputs.cache-hit != 'true' || steps.cache-qt.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+          Invoke-WebRequest -Uri https://aka.ms/vs/18/stable/vs_buildtools.exe -OutFile $exe
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList `
+            '--quiet','--wait','--norestart','--nocache', `
+            '--add','Microsoft.VisualStudio.Workload.VCTools', `
+            '--add','Microsoft.VisualStudio.Component.VC.Tools.ARM64', `
+            '--add','Microsoft.VisualStudio.Component.VC.ATL.ARM64'
+          Remove-Item $exe -Force -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
+
+      - name: Native Tools Command Prompt
+        if: steps.cache-third-party.outputs.cache-hit != 'true' || steps.cache-libs.outputs.cache-hit != 'true' || steps.cache-qt.outputs.cache-hit != 'true'
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: arm64
+          sdk: ${{ env.SDK }}
+
+      - name: Configure NuGet sources
+        if: steps.cache-third-party.outputs.cache-hit != 'true' || steps.cache-libs.outputs.cache-hit != 'true' || steps.cache-qt.outputs.cache-hit != 'true'
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Build ARM64 Release libraries
+        if: steps.cache-third-party.outputs.cache-hit != 'true' || steps.cache-libs.outputs.cache-hit != 'true' || steps.cache-qt.outputs.cache-hit != 'true'
+        run: |
+          set CARGO_INCREMENTAL=0
+          set SKIP_DUMPSYMS=1
+          %TBUILD%\%REPO_NAME%\Telegram\build\prepare\win.bat skip-debug silent
+
+      - name: Prune library build artifacts
+        if: (!cancelled()) && (steps.cache-third-party.outputs.cache-hit != 'true' || steps.cache-libs.outputs.cache-hit != 'true' || steps.cache-qt.outputs.cache-hit != 'true')
+        shell: bash
+        run: |
+          bash "$TBUILD/$REPO_NAME/Telegram/build/libraries_prune.sh" "$LibrariesPath" tdesktop_rust/out \
+            -name '*.lib' -o -name '*.a' -o -name '*.exe' -o -name '*.h' -o -name '*.hpp' -o -name '*.inc' \
+            -o -name '*.cmake' -o -name '*.pc' -o -path '*/include/*' -o -path '*/objects-*' \
+            -o -path '*/cache_keys/*' -o -path '*/patches/*' -o -path '*/nv-codec-headers/*' \
+            -o -path '*/src/wallet_engine/*'
+
+      - name: Save ThirdParty cache
+        if: steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-arm64-third-party-${{ env.CACHE_KEY }}
+
+      - name: Save Libraries cache
+        if: steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-libs-${{ env.CACHE_KEY }}
+
+      - name: Save Qt cache
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-qt-${{ env.CACHE_KEY }}
+
+      - name: Save partial ThirdParty cache on failure
+        if: failure() && steps.cache-third-party.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-arm64-third-party-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save partial Libraries cache on failure
+        if: failure() && steps.cache-libs.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-libs-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Save partial Qt cache on failure
+        if: failure() && steps.cache-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-qt-partial-${{ github.run_id }}-${{ github.run_attempt }}
+
+  build:
+    name: Build AyuGram (Windows ARM64 Release)
+    needs: libraries
+    if: ${{ !cancelled() && needs.libraries.result == 'success' && inputs.only_libs != true }}
+    runs-on: windows-11-arm
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: cmd
+    steps:
+      - name: Clean up preinstalled software
+        shell: pwsh
+        run: |
+          $before = (Get-PSDrive C).Free / 1GB
+          Get-Service docker -ErrorAction SilentlyContinue | Stop-Service -ErrorAction SilentlyContinue
+          wsl --shutdown 2> $null
+          Remove-Item "C:\Android\android-sdk", "C:\Program Files\dotnet", "C:\Miniconda", "C:\msys64", "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup", "$env:LOCALAPPDATA\Docker", "C:\ProgramData\DockerDesktop", "C:\Program Files\PostgreSQL", "C:\PostgreSQL", "C:\Program Files\MongoDB", "C:\Program Files\MySQL" -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item "C:\ghcup", "C:\cabal", "C:\Program Files\LLVM", "C:\vcpkg", "C:\tools\kotlinc", "C:\tools\php", "C:\tools\Apache24", "C:\tools\nginx-*", "C:\selenium", "C:\SeleniumWebDrivers", "C:\Program Files\R", "C:\Program Files (x86)\R", "C:\rtools*", "C:\Program Files\Google\Chrome*", "C:\Program Files (x86)\Google\Chrome*", "C:\Program Files\Mozilla Firefox*", "C:\ProgramData\Package Cache" -Recurse -Force -ErrorAction SilentlyContinue
+          Get-ChildItem "C:\ProgramData\Microsoft\VisualStudio\Packages" -Exclude _Instances -ErrorAction SilentlyContinue | Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item C:\hostedtoolcache\windows\Go*, C:\hostedtoolcache\windows\Ruby*, C:\hostedtoolcache\windows\PyPy*, C:\hostedtoolcache\windows\Java_*, C:\hostedtoolcache\windows\NuGet* -Recurse -Force -ErrorAction SilentlyContinue
+          Write-Host ('{0:N1} GB -> {1:N1} GB free' -f $before, ((Get-PSDrive C).Free / 1GB))
+          exit 0
+
+      - name: Prepare directories
+        run: |
+          mkdir %userprofile%\TBuild\Libraries
+          mklink /d %GITHUB_WORKSPACE%\TBuild %userprofile%\TBuild
+          echo TBUILD=%GITHUB_WORKSPACE%\TBuild>>%GITHUB_ENV%
+          echo LibrariesPath=%GITHUB_WORKSPACE%\TBuild\Libraries>>%GITHUB_ENV%
+
+      - name: Get repository name
+        shell: bash
+        run: echo "REPO_NAME=${GITHUB_REPOSITORY##*/}" >> $GITHUB_ENV
+
+      - name: Checkout repository with submodules
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+          path: ${{ env.TBUILD }}\${{ env.REPO_NAME }}
+
+      - name: Compute SDK, version, and cache key
+        shell: bash
+        run: |
+          DOCPATH=$TBUILD/$REPO_NAME/docs/building-win.md
+          SDK="$(grep "SDK version" "$DOCPATH" | sed -r 's/.*\*\*(.*)\*\* SDK version.*/\1/')"
+          echo "SDK=$SDK" >> "$GITHUB_ENV"
+
+          APP_VERSION="$(awk '$1 == "AppVersionStr" { print $2 }' "$TBUILD/$REPO_NAME/Telegram/build/version")"
+          echo "APP_VERSION=$APP_VERSION" >> "$GITHUB_ENV"
+
+          CACHE_KEY="$({
+            sha256sum "$TBUILD/$REPO_NAME/$PREPARE_PATH"
+            sha256sum "$TBUILD/$REPO_NAME/Telegram/build/prepare/msvc.py"
+            sha256sum "$TBUILD/$REPO_NAME/Telegram/build/qt_version.py"
+            echo "$SDK"
+            echo "win-arm64-release-v1"
+          } | sha256sum | awk '{ print $1 }')"
+          echo "CACHE_KEY=$CACHE_KEY" >> "$GITHUB_ENV"
+          echo "APP_VERSION=$APP_VERSION SDK=$SDK CACHE_KEY=$CACHE_KEY"
+
+          sed -i '/CMAKE_${lang}_FLAGS_DEBUG_INIT/s/${_Zi}//' "$PROGRAMFILES"/CMake/share/cmake*/Modules/Platform/Windows-MSVC.cmake
+          git config --global user.email "builder@example.com"
+          git config --global user.name "AyuGram Builder"
+
+      - name: Restore ThirdParty cache
+        id: cache-third-party
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ env.TBUILD }}\ThirdParty
+          key: win-arm64-third-party-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-third-party-
+
+      - name: Restore Libraries cache
+        id: cache-libs
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\*
+            !${{ env.LibrariesPath }}\cache_keys
+            !${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\*
+            !${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-libs-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-libs-
+
+      - name: Restore Qt cache
+        id: cache-qt
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            ${{ env.LibrariesPath }}\[qQ]t[_-]*
+            ${{ env.LibrariesPath }}\cache_keys\[qQ]t[_-]*
+          key: win-arm64-qt-${{ env.CACHE_KEY }}
+          restore-keys: win-arm64-qt-
+
+      - name: Install VS 2026 Build Tools (ARM64)
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:RUNNER_TEMP 'vs_buildtools.exe'
+          Invoke-WebRequest -Uri https://aka.ms/vs/18/stable/vs_buildtools.exe -OutFile $exe
+          $p = Start-Process -FilePath $exe -Wait -PassThru -ArgumentList `
+            '--quiet','--wait','--norestart','--nocache', `
+            '--add','Microsoft.VisualStudio.Workload.VCTools', `
+            '--add','Microsoft.VisualStudio.Component.VC.Tools.ARM64', `
+            '--add','Microsoft.VisualStudio.Component.VC.ATL.ARM64'
+          Remove-Item $exe -Force -ErrorAction SilentlyContinue
+          if ($p.ExitCode -ne 0 -and $p.ExitCode -ne 3010) { exit $p.ExitCode }
+
+      - name: Native Tools Command Prompt
+        uses: Eden-CI/msvc-dev-cmd@master
+        with:
+          arch: arm64
+          sdk: ${{ env.SDK }}
+
+      - name: Configure NuGet sources
+        run: |
+          nuget sources Disable -Name "Microsoft Visual Studio Offline Packages"
+          nuget sources Add -Source https://api.nuget.org/v3/index.json & exit 0
+
+      - name: Configure and build AyuGram Release (ARM64)
+        run: |
+          echo Platform=%Platform% VCToolsVersion=%VCToolsVersion%
+          cd %TBUILD%\%REPO_NAME%\Telegram
+          set CXXFLAGS=/Zc:inline
+          call configure.bat ^
+            -G "Ninja Multi-Config" ^
+            -D TDESKTOP_API_ID=2040 ^
+            -D TDESKTOP_API_HASH=b18441a1ff607e10a989891a5462e627 ^
+            -D CMAKE_CONFIGURATION_TYPES=Release ^
+            -D CMAKE_POLICY_DEFAULT_CMP0218=OLD ^
+            -D "CMAKE_MSVC_DEBUG_INFORMATION_FORMAT=" ^
+            -D DESKTOP_APP_DISABLE_AUTOUPDATE=ON ^
+            -D DESKTOP_APP_DISABLE_CRASH_REPORTS=ON ^
+            -D CMAKE_AUTOGEN_ORIGIN_DEPENDS=OFF ^
+            -D CMAKE_ADD_CUSTOM_COMMAND_DEPENDS_EXPLICIT_ONLY=ON
+          if errorlevel 1 exit /b 1
+          cmake --build ..\out --config Release --target Telegram --parallel
+
+      - name: Verify ARM64 binaries and package portable ZIP
+        shell: pwsh
+        run: |
+          $outDir = Join-Path $env:TBUILD "$($env:REPO_NAME)\out\Release"
+          $exe = Join-Path $outDir "AyuGram.exe"
+          $helper = Join-Path $outDir "modules\arm64\TelegramWidgetHelper.exe"
+
+          if (-not (Test-Path $exe)) { throw "Missing $exe" }
+          if (-not (Test-Path $helper)) { throw "Missing $helper" }
+
+          function Assert-Arm64Pe($path) {
+            $bytes = [System.IO.File]::ReadAllBytes($path)
+            $peOffset = [BitConverter]::ToInt32($bytes, 0x3C)
+            $machine = [BitConverter]::ToUInt16($bytes, $peOffset + 4)
+            Write-Host ("{0}: size={1:N2} MB, PE Machine=0x{2:X4}" -f (Split-Path $path -Leaf), ($bytes.Length / 1MB), $machine)
+            if ($machine -ne 0xAA64) {
+              throw "$path is not ARM64 (expected 0xAA64, got 0x$($machine.ToString('X4')))"
+            }
+          }
+
+          Assert-Arm64Pe $exe
+          Assert-Arm64Pe $helper
+
+          $stage = Join-Path $env:GITHUB_WORKSPACE "release_stage\AyuGram"
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+          Copy-Item $exe $stage
+          Copy-Item (Join-Path $outDir "modules") (Join-Path $stage "modules") -Recurse -Force
+
+          $dist = Join-Path $env:GITHUB_WORKSPACE "dist"
+          New-Item -ItemType Directory -Force -Path $dist | Out-Null
+          $zipName = "AyuGram-v$($env:APP_VERSION)-win-arm64-portable.zip"
+          $zipPath = Join-Path $dist $zipName
+          $sevenZip = Get-Command 7z -ErrorAction SilentlyContinue
+          if (-not $sevenZip -and (Test-Path "C:\Program Files\7-Zip\7z.exe")) {
+            $sevenZip = Get-Item "C:\Program Files\7-Zip\7z.exe"
+          }
+          if ($sevenZip) {
+            & $sevenZip.FullName a -tzip -mx9 $zipPath "$stage\*"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } else {
+            Compress-Archive -Path "$stage\*" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+          }
+
+          $hash = (Get-FileHash $zipPath -Algorithm SHA256).Hash.ToLower()
+          "$hash  $zipName" | Set-Content (Join-Path $dist "$zipName.sha256") -Encoding ascii
+          Write-Host "Packaged: $zipName (SHA256: $hash)"
+          echo "ZIP_NAME=$zipName" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          echo "ZIP_SHA256=$hash" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Upload portable ZIP artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: AyuGram-v${{ env.APP_VERSION }}-win-arm64-portable
+          path: dist\
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.publish_release != false }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="v${APP_VERSION}-win-arm64"
+          TITLE="AyuGram Desktop v${APP_VERSION} (Windows ARM64)"
+          NOTES=$(cat <<EOF
+          Native **Windows on ARM (ARM64)** Release portable build of [AyuGram/AyuGramDesktop](https://github.com/AyuGram/AyuGramDesktop) \`v${APP_VERSION}\`.
+
+          ### Contents
+          - \`AyuGram.exe\` (PE Machine \`0xAA64\` / ARM64)
+          - \`modules/arm64/TelegramWidgetHelper.exe\` (PE Machine \`0xAA64\` / ARM64)
+
+          ### Notes
+          - Built natively on GitHub Actions \`windows-11-arm\` with Visual Studio 2026 ARM64 Build Tools.
+          - Auto-update and crash reporting are disabled in this community/self-built ARM64 release so it will not be overwritten by x64 or stock Telegram updates.
+          - Extract the entire archive (keep the \`modules\` folder next to \`AyuGram.exe\`) and launch \`AyuGram.exe\`.
+
+          ### SHA-256
+          \`${ZIP_SHA256}  ${ZIP_NAME}\`
+          EOF
+          )
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" --clobber
+            gh release edit "$TAG" --title "$TITLE" --notes "$NOTES"
+          else
+            gh release create "$TAG" "dist/${ZIP_NAME}" "dist/${ZIP_NAME}.sha256" \
+              --title "$TITLE" \
+              --notes "$NOTES"
+          fi
